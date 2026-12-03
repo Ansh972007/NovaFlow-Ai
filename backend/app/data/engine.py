@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from sqlalchemy import create_engine, event, text
@@ -24,6 +25,8 @@ def create_data_engine(database_url: str | None = None, **overrides: Any) -> Eng
     connect_args: dict[str, Any] = {}
     if kind == DialectKind.SQLITE:
         connect_args["check_same_thread"] = False
+    elif kind == DialectKind.POSTGRESQL and "+asyncpg" not in url:
+        connect_args["connect_timeout"] = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))
 
     engine_kwargs: dict[str, Any] = {
         "pool_pre_ping": True,

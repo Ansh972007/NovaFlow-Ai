@@ -64,13 +64,12 @@ API_PREFIX = "/api/v1"
 async def lifespan(_app: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     require_secure_jwt_secret()
-    assert_production_bootstrap_safe(ADMIN_PASSWORD)
     init_db()
     db = SessionLocal()
     try:
         if db.query(User).count() == 0:
-            # STRICT: Always enforce strong password in all environments
-            # This is a non-bypassable security requirement
+            # STRICT: Always enforce strong password when creating the initial admin
+            assert_production_bootstrap_safe(ADMIN_PASSWORD)
             assert_first_admin_password(ADMIN_PASSWORD)
             admin = User(
                 user_name=ADMIN_USER,
@@ -96,14 +95,20 @@ async def lifespan(_app: FastAPI):
             seed_demo_data(db)
         load_settings(db)
         ensure_default_provider(db)
-        from app.services.workspace_integrations import apply_public_base_from_env
+        try:
+            from app.services.workspace_integrations import apply_public_base_from_env
 
-        applied = apply_public_base_from_env(db)
-        if applied:
-            print(f"[NovaFlow] Public API base URL: {applied}")
+            applied = apply_public_base_from_env(db)
+            if applied:
+                print(f"[NovaFlow] Public API base URL: {applied}")
+        except Exception as exc:
+            print(f"[NovaFlow] Public base URL sync skipped: {exc}")
     finally:
         db.close()
-    init_vector_store()
+    try:
+        init_vector_store()
+    except Exception as exc:
+        print(f"[NovaFlow] Vector store init fallback: {exc}")
 
     from app.services.eval_scheduler import background_scheduler_loop
 

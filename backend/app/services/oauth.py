@@ -83,7 +83,12 @@ def list_enabled_providers(db: Session | None = None) -> list[dict[str, str]]:
     return items
 
 
-def redirect_uri(provider: str, db: Session | None = None, workspace_id: int | None = None) -> str:
+def redirect_uri(
+    provider: str,
+    db: Session | None = None,
+    workspace_id: int | None = None,
+    public_base: str | None = None,
+) -> str:
     if db and workspace_id:
         try:
             from app.services.workspace_integrations import resolve_public_base_url
@@ -94,14 +99,24 @@ def redirect_uri(provider: str, db: Session | None = None, workspace_id: int | N
         except Exception:
             pass
     base = OAUTH_REDIRECT_BASE.rstrip("/")
+    if public_base and (
+        not base or base.startswith("http://localhost") or base.startswith("http://127.0.0.1")
+    ):
+        base = public_base.rstrip("/")
     return f"{base}/api/v1/auth/oauth/{provider}/callback"
 
 
-def create_oauth_state(provider: str, return_to: str | None = None) -> str:
+def create_oauth_state(
+    provider: str,
+    return_to: str | None = None,
+    redirect_to: str | None = None,
+) -> str:
     expire = datetime.utcnow() + timedelta(minutes=10)
-    payload = {"provider": provider, "nonce": secrets.token_urlsafe(12), "exp": expire}
+    payload: dict[str, Any] = {"provider": provider, "nonce": secrets.token_urlsafe(12), "exp": expire}
     if return_to:
         payload["return_to"] = return_to.strip().rstrip("/")
+    if redirect_to:
+        payload["redirect_uri"] = redirect_to.strip()
     return jwt.encode(
         payload,
         JWT_SECRET,
@@ -131,23 +146,30 @@ def build_authorize_url(
     provider: str,
     db: Session | None = None,
     return_to: str | None = None,
+    public_base: str | None = None,
 ) -> str | None:
     cfg = _provider_config(db).get(provider)
     if not cfg or not cfg["client_id"] or not cfg["client_secret"]:
         return None
+    cb_uri = redirect_uri(provider, db=db, public_base=public_base)
     params = {
         "client_id": cfg["client_id"],
-        "redirect_uri": redirect_uri(provider),
+        "redirect_uri": cb_uri,
         "response_type": "code",
         "scope": cfg["scope"],
-        "state": create_oauth_state(provider, return_to=return_to),
+        "state": create_oauth_state(provider, return_to=return_to, redirect_to=cb_uri),
         "access_type": "online",
         "prompt": "select_account",
     }
     return f"{cfg['authorize_url']}?{urlencode(params)}"
 
 
-async def exchange_code(provider: str, code: str, db: Session | None = None) -> dict[str, Any]:
+async def exchange_code(
+    provider: str,
+    code: str,
+    db: Session | None = None,
+    callback_uri: str | None = None,
+) -> dict[str, Any]:
     cfg = _provider_config(db)[provider]
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.post(
@@ -156,7 +178,7 @@ async def exchange_code(provider: str, code: str, db: Session | None = None) -> 
                 "client_id": cfg["client_id"],
                 "client_secret": cfg["client_secret"],
                 "code": code,
-                "redirect_uri": redirect_uri(provider),
+                "redirect_uri": callback_uri or redirect_uri(provider, db=db),
                 "grant_type": "authorization_code",
             },
             headers={"Accept": "application/json"},

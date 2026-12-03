@@ -11,7 +11,7 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 PORT = int(os.getenv("PORT") or os.getenv("NOVAFLOW_PORT", "3001"))
-NOVAFLOW_ENV = os.getenv("NOVAFLOW_ENV", "development")
+NOVAFLOW_ENV = os.getenv("NOVAFLOW_ENV", os.getenv("ENV", "development")).lower()
 
 _raw_db_url = os.getenv(
     "DATABASE_URL",
@@ -24,13 +24,32 @@ else:
     DATABASE_URL = _raw_db_url
 
 REDIS_URL = os.getenv("REDIS_URL", "")
+_INSECURE_JWT_DEFAULTS = {
+    "",
+    "novaflow-dev-secret-change-in-prod",
+    "novaflow-local-dev-secret",
+    "novaflow-local-dev-secret-change-before-prod",
+    "novaflow-dev-jwt-change-me-in-production",
+    "novaflow-test-secret",
+    "secret",
+    "changeme",
+    "change-me",
+    "change_me",
+}
 _raw_jwt = (os.getenv("JWT_SECRET") or "").strip()
-if _raw_jwt and len(_raw_jwt) >= 32 and _raw_jwt != "novaflow-dev-secret-change-in-prod":
+if _raw_jwt and len(_raw_jwt) >= 32 and _raw_jwt not in _INSECURE_JWT_DEFAULTS:
     JWT_SECRET = _raw_jwt
 elif NOVAFLOW_ENV in ("production", "prod"):
     import secrets
+    import warnings
 
-    JWT_SECRET = _raw_jwt if len(_raw_jwt) >= 32 else secrets.token_hex(32)
+    if _raw_jwt:
+        warnings.warn(
+            "JWT_SECRET uses an insecure default or is shorter than 32 chars; "
+            "generating an ephemeral secret for this process.",
+            stacklevel=2,
+        )
+    JWT_SECRET = secrets.token_hex(32)
 else:
     JWT_SECRET = _raw_jwt or "novaflow-dev-secret-change-in-prod"
 

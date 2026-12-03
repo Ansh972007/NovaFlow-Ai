@@ -158,6 +158,40 @@ def test_gather_not_ready_with_missing_credentials():
     assert "Instagram" in (meta.get("message") or "")
 
 
+def test_oauth_url_and_start_fallback(test_client, monkeypatch):
+    import app.services.oauth as oauth_svc
+
+    monkeypatch.setattr(oauth_svc, "GOOGLE_CLIENT_ID", "test-client-id")
+    monkeypatch.setattr(oauth_svc, "GOOGLE_CLIENT_SECRET", "test-client-secret")
+    monkeypatch.setattr(oauth_svc, "OAUTH_REDIRECT_BASE", "http://localhost:3001")
+
+    res = test_client.get(
+        "/api/v1/auth/oauth/google/url?return_to=https://nova-flow-ai-alpha.vercel.app",
+        headers={"Host": "novaflow-ai.onrender.com", "X-Forwarded-Proto": "https"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status_code"] == 200
+    auth_url = body["data"]["url"]
+    assert "accounts.google.com/o/oauth2/v2/auth" in auth_url
+    assert "https%3A%2F%2Fnovaflow-ai.onrender.com%2Fapi%2Fv1%2Fauth%2Foauth%2Fgoogle%2Fcallback" in auth_url
+
+    monkeypatch.setattr(oauth_svc, "GOOGLE_CLIENT_ID", "")
+    monkeypatch.setattr(oauth_svc, "GOOGLE_CLIENT_SECRET", "")
+    res_missing = test_client.get(
+        "/api/v1/auth/oauth/google/url?return_to=https://nova-flow-ai-alpha.vercel.app"
+    )
+    assert res_missing.status_code == 200
+    assert res_missing.json()["status_code"] == 404
+
+    res_start = test_client.get(
+        "/api/v1/auth/oauth/google/start?return_to=https://nova-flow-ai-alpha.vercel.app",
+        follow_redirects=False,
+    )
+    assert res_start.status_code in (302, 307)
+    assert res_start.headers["location"].startswith("https://nova-flow-ai-alpha.vercel.app/login?error=")
+
+
 # Manual transcript checklist (run after API restart):
 # - Gmail workflow compose shows gather slots, not fake "Everything looks ready"
 # - Jira / calendar / telegram goals use integration-specific nodes

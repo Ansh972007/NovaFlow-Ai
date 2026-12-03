@@ -1590,7 +1590,11 @@ try:
     engine = create_data_engine(DATABASE_URL)
     attach_engine_metrics(engine)
 except Exception:
-    connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+    connect_args = (
+        {"check_same_thread": False}
+        if DATABASE_URL.startswith("sqlite")
+        else ({"connect_timeout": 10} if DATABASE_URL.startswith("postgres") else {})
+    )
     engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args=connect_args)
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
@@ -1632,12 +1636,20 @@ def _add_column_if_missing(
     ddl: str,
     *,
     backfill_sql: str | None = None,
+    existing_tables: set[str] | None = None,
+    col_cache: dict[str, set[str]] | None = None,
 ) -> None:
     from sqlalchemy import text
 
-    if table not in insp.get_table_names():
+    tables = existing_tables if existing_tables is not None else set(insp.get_table_names())
+    if table not in tables:
         return
-    cols = {c["name"] for c in insp.get_columns(table)}
+    if col_cache is not None:
+        if table not in col_cache:
+            col_cache[table] = {c["name"] for c in insp.get_columns(table)}
+        cols = col_cache[table]
+    else:
+        cols = {c["name"] for c in insp.get_columns(table)}
     if col in cols:
         return
     try:
@@ -1646,88 +1658,98 @@ def _add_column_if_missing(
             conn.execute(text(norm_ddl))
             if backfill_sql:
                 conn.execute(text(backfill_sql))
+        cols.add(col)
     except Exception as exc:
         _schema_log.warning("Schema migration skipped for %s.%s: %s", table, col, exc)
 
 
-
 def migrate_schema():
-    """Lightweight SQLite/MySQL column migrations for dev upgrades."""
+    """Lightweight SQLite/MySQL/PostgreSQL column migrations for upgrades."""
     from sqlalchemy import inspect, text
 
     insp = inspect(engine)
-    if "knowledge_chunks" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("knowledge_chunks")}
-        if "embedding_json" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE knowledge_chunks ADD COLUMN embedding_json TEXT"))
-    if "knowledge_files" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("knowledge_files")}
-        if "error_message" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE knowledge_files ADD COLUMN error_message TEXT"))
-    if "knowledge_bases" in insp.get_table_names():
+    existing_tables = set(insp.get_table_names())
+    col_cache: dict[str, set[str]] = {}
+
+    if _IS_POSTGRES:
+        try:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT table_name, column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema()"
+                    )
+                ).fetchall()
+                for tname, cname in rows:
+                    col_cache.setdefault(tname, set()).add(cname)
+        except Exception as exc:
+            _schema_log.warning("Bulk column preload skipped: %s", exc)
+
+    def _ensure_table(name: str) -> None:
+        if name not in existing_tables and name in Base.metadata.tables:
+            try:
+                Base.metadata.tables[name].create(bind=engine, checkfirst=True)
+                existing_tables.add(name)
+                col_cache[name] = {c.name for c in Base.metadata.tables[name].columns}
+            except Exception as exc:
+                _schema_log.warning("Table creation skipped for %s: %s", name, exc)
+
+    def _ensure_col(table: str, col: str, ddl: str, *, backfill_sql: str | None = None) -> None:
         _add_column_if_missing(
             insp,
-            "knowledge_bases",
-            "classification",
-            "ALTER TABLE knowledge_bases ADD COLUMN classification VARCHAR(16) DEFAULT 'internal'",
-            backfill_sql="UPDATE knowledge_bases SET classification = 'internal' WHERE classification IS NULL OR classification = ''",
+            table,
+            col,
+            ddl,
+            backfill_sql=backfill_sql,
+            existing_tables=existing_tables,
+            col_cache=col_cache,
         )
-        _add_column_if_missing(
-            insp,
-            "knowledge_bases",
-            "workspace_id",
-            "ALTER TABLE knowledge_bases ADD COLUMN workspace_id INTEGER",
+
+    _ensure_col("knowledge_chunks", "embedding_json", "ALTER TABLE knowledge_chunks ADD COLUMN embedding_json TEXT")
+    _ensure_col("knowledge_files", "error_message", "ALTER TABLE knowledge_files ADD COLUMN error_message TEXT")
+    _ensure_col(
+        "knowledge_bases",
+        "classification",
+        "ALTER TABLE knowledge_bases ADD COLUMN classification VARCHAR(16) DEFAULT 'internal'",
+        backfill_sql="UPDATE knowledge_bases SET classification = 'internal' WHERE classification IS NULL OR classification = ''",
+    )
+    _ensure_col("knowledge_bases", "workspace_id", "ALTER TABLE knowledge_bases ADD COLUMN workspace_id INTEGER")
+
+    if "users" in existing_tables:
+        _ensure_col(
+            "users",
+            "role",
+            "ALTER TABLE users ADD COLUMN role VARCHAR(16) DEFAULT 'editor'",
+            backfill_sql="UPDATE users SET role = 'admin' WHERE user_id = 1",
         )
-    if "users" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("users")}
-        if "role" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(16) DEFAULT 'editor'"))
-                conn.execute(text("UPDATE users SET role = 'admin' WHERE user_id = 1"))
         for col, ddl in [
             ("email", "ALTER TABLE users ADD COLUMN email VARCHAR(255)"),
             ("oauth_provider", "ALTER TABLE users ADD COLUMN oauth_provider VARCHAR(32)"),
             ("oauth_subject", "ALTER TABLE users ADD COLUMN oauth_subject VARCHAR(128)"),
+            ("user_api_key_enc", "ALTER TABLE users ADD COLUMN user_api_key_enc TEXT"),
+            ("user_api_provider", "ALTER TABLE users ADD COLUMN user_api_provider VARCHAR(32) DEFAULT 'openrouter'"),
+            ("user_api_model", "ALTER TABLE users ADD COLUMN user_api_model VARCHAR(120) DEFAULT 'openai/gpt-4o-mini'"),
+            ("user_api_base_url", "ALTER TABLE users ADD COLUMN user_api_base_url VARCHAR(512) DEFAULT ''"),
         ]:
-            if col not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
+            _ensure_col("users", col, ddl)
 
-    workspace_cols = {
-        "assistants": "ALTER TABLE assistants ADD COLUMN workspace_id INTEGER",
-        "knowledge_bases": "ALTER TABLE knowledge_bases ADD COLUMN workspace_id INTEGER",
-        "workflows": "ALTER TABLE workflows ADD COLUMN workspace_id INTEGER",
-        "workflow_runs": "ALTER TABLE workflow_runs ADD COLUMN workspace_id INTEGER",
-        "usage_events": "ALTER TABLE usage_events ADD COLUMN workspace_id INTEGER",
-    }
-    for table, ddl in workspace_cols.items():
-        if table in insp.get_table_names():
-            cols = {c["name"] for c in insp.get_columns(table)}
-            if "workspace_id" not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
+    _ensure_col("workspace_settings", "active_provider_id", "ALTER TABLE workspace_settings ADD COLUMN active_provider_id INTEGER")
 
-    if "finetune_jobs" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("finetune_jobs")}
-        for col, ddl in [
-            ("webhook_url", "ALTER TABLE finetune_jobs ADD COLUMN webhook_url VARCHAR(500) DEFAULT ''"),
-            ("webhook_sent", "ALTER TABLE finetune_jobs ADD COLUMN webhook_sent INTEGER DEFAULT 0"),
-            ("auto_eval_suite_id", "ALTER TABLE finetune_jobs ADD COLUMN auto_eval_suite_id INTEGER"),
-            ("auto_eval_run_id", "ALTER TABLE finetune_jobs ADD COLUMN auto_eval_run_id INTEGER"),
-        ]:
-            if col not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
+    for table in ("assistants", "knowledge_bases", "workflows", "workflow_runs", "usage_events"):
+        _ensure_col(table, "workspace_id", f"ALTER TABLE {table} ADD COLUMN workspace_id INTEGER")
 
-    if "dev_projects" not in insp.get_table_names():
-        Base.metadata.tables["dev_projects"].create(bind=engine, checkfirst=True)
+    for col, ddl in [
+        ("webhook_url", "ALTER TABLE finetune_jobs ADD COLUMN webhook_url VARCHAR(500) DEFAULT ''"),
+        ("webhook_sent", "ALTER TABLE finetune_jobs ADD COLUMN webhook_sent INTEGER DEFAULT 0"),
+        ("auto_eval_suite_id", "ALTER TABLE finetune_jobs ADD COLUMN auto_eval_suite_id INTEGER"),
+        ("auto_eval_run_id", "ALTER TABLE finetune_jobs ADD COLUMN auto_eval_run_id INTEGER"),
+    ]:
+        _ensure_col("finetune_jobs", col, ddl)
 
-    if "workspace_integrations" not in insp.get_table_names():
-        Base.metadata.tables["workspace_integrations"].create(bind=engine, checkfirst=True)
-    elif "workspace_integrations" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("workspace_integrations")}
+    _ensure_table("dev_projects")
+    _ensure_table("workspace_integrations")
+
+    if "workspace_integrations" in existing_tables:
         for col, ddl in [
             ("public_base_url", "ALTER TABLE workspace_integrations ADD COLUMN public_base_url VARCHAR(500) DEFAULT ''"),
             ("telegram_webhook_workflow_id", "ALTER TABLE workspace_integrations ADD COLUMN telegram_webhook_workflow_id VARCHAR(32) DEFAULT ''"),
@@ -1757,51 +1779,29 @@ def migrate_schema():
             ("slack_events_url", "ALTER TABLE workspace_integrations ADD COLUMN slack_events_url VARCHAR(500) DEFAULT ''"),
             ("slack_events_registered_at", "ALTER TABLE workspace_integrations ADD COLUMN slack_events_registered_at DATETIME"),
         ]:
-            if col not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
+            _ensure_col("workspace_integrations", col, ddl)
 
-    if "saved_agents" not in insp.get_table_names():
-        Base.metadata.tables["saved_agents"].create(bind=engine, checkfirst=True)
+    _ensure_table("saved_agents")
+    _ensure_col("eval_schedules", "cron_expression", "ALTER TABLE eval_schedules ADD COLUMN cron_expression VARCHAR(64) DEFAULT ''")
 
-    if "eval_schedules" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("eval_schedules")}
-        if "cron_expression" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE eval_schedules ADD COLUMN cron_expression VARCHAR(64) DEFAULT ''"))
+    for col, ddl in [
+        ("pagerduty_routing_key", "ALTER TABLE eval_regression_alerts ADD COLUMN pagerduty_routing_key VARCHAR(64) DEFAULT ''"),
+        ("opsgenie_api_key", "ALTER TABLE eval_regression_alerts ADD COLUMN opsgenie_api_key VARCHAR(128) DEFAULT ''"),
+        ("use_workspace_slack", "ALTER TABLE eval_regression_alerts ADD COLUMN use_workspace_slack INTEGER DEFAULT 0"),
+    ]:
+        _ensure_col("eval_regression_alerts", col, ddl)
 
-    if "eval_regression_alerts" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("eval_regression_alerts")}
-        for col, ddl in [
-            ("pagerduty_routing_key", "ALTER TABLE eval_regression_alerts ADD COLUMN pagerduty_routing_key VARCHAR(64) DEFAULT ''"),
-            ("opsgenie_api_key", "ALTER TABLE eval_regression_alerts ADD COLUMN opsgenie_api_key VARCHAR(128) DEFAULT ''"),
-            ("use_workspace_slack", "ALTER TABLE eval_regression_alerts ADD COLUMN use_workspace_slack INTEGER DEFAULT 0"),
-        ]:
-            if col not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
-
-    if "workflows" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("workflows")}
-        for col, ddl in [
-            ("webhook_token", "ALTER TABLE workflows ADD COLUMN webhook_token VARCHAR(64) DEFAULT ''"),
-            ("is_public", "ALTER TABLE workflows ADD COLUMN is_public INTEGER DEFAULT 0"),
-        ]:
-            if col not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
+    for col, ddl in [
+        ("webhook_token", "ALTER TABLE workflows ADD COLUMN webhook_token VARCHAR(64) DEFAULT ''"),
+        ("is_public", "ALTER TABLE workflows ADD COLUMN is_public INTEGER DEFAULT 0"),
+    ]:
+        _ensure_col("workflows", col, ddl)
 
     for table in ("workflow_versions", "workflow_ratings", "workflow_comments", "workflow_schedules", "workflow_presence", "workflow_presence_sessions"):
-        if table not in insp.get_table_names():
-            Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        _ensure_table(table)
 
-    if "workflows" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("workflows")}
-        if "run_webhook_url" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE workflows ADD COLUMN run_webhook_url VARCHAR(500) DEFAULT ''"))
+    _ensure_col("workflows", "run_webhook_url", "ALTER TABLE workflows ADD COLUMN run_webhook_url VARCHAR(500) DEFAULT ''")
 
-    # Enterprise security + multi-tenant platform tables
     for table in (
         "auth_sessions",
         "refresh_tokens",
@@ -1815,41 +1815,26 @@ def migrate_schema():
         "workspace_invites",
         "emergency_access_grants",
     ):
-        if table not in insp.get_table_names() and table in Base.metadata.tables:
-            Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        _ensure_table(table)
 
-    if "workspaces" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("workspaces")}
-        for col, ddl in [
-            ("organization_id", "ALTER TABLE workspaces ADD COLUMN organization_id INTEGER"),
-            ("workspace_type", "ALTER TABLE workspaces ADD COLUMN workspace_type VARCHAR(32) DEFAULT 'personal'"),
-            ("logo_url", "ALTER TABLE workspaces ADD COLUMN logo_url VARCHAR(500) DEFAULT ''"),
-            ("region", "ALTER TABLE workspaces ADD COLUMN region VARCHAR(64) DEFAULT 'global'"),
-            ("timezone", "ALTER TABLE workspaces ADD COLUMN timezone VARCHAR(64) DEFAULT 'UTC'"),
-            ("language", "ALTER TABLE workspaces ADD COLUMN language VARCHAR(16) DEFAULT 'en'"),
-            ("visibility", "ALTER TABLE workspaces ADD COLUMN visibility VARCHAR(16) DEFAULT 'private'"),
-            ("deleted_at", "ALTER TABLE workspaces ADD COLUMN deleted_at DATETIME"),
-            ("created_by", "ALTER TABLE workspaces ADD COLUMN created_by INTEGER"),
-            ("updated_by", "ALTER TABLE workspaces ADD COLUMN updated_by INTEGER"),
-        ]:
-            if col not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
+    for col, ddl in [
+        ("organization_id", "ALTER TABLE workspaces ADD COLUMN organization_id INTEGER"),
+        ("workspace_type", "ALTER TABLE workspaces ADD COLUMN workspace_type VARCHAR(32) DEFAULT 'personal'"),
+        ("logo_url", "ALTER TABLE workspaces ADD COLUMN logo_url VARCHAR(500) DEFAULT ''"),
+        ("region", "ALTER TABLE workspaces ADD COLUMN region VARCHAR(64) DEFAULT 'global'"),
+        ("timezone", "ALTER TABLE workspaces ADD COLUMN timezone VARCHAR(64) DEFAULT 'UTC'"),
+        ("language", "ALTER TABLE workspaces ADD COLUMN language VARCHAR(16) DEFAULT 'en'"),
+        ("visibility", "ALTER TABLE workspaces ADD COLUMN visibility VARCHAR(16) DEFAULT 'private'"),
+        ("deleted_at", "ALTER TABLE workspaces ADD COLUMN deleted_at DATETIME"),
+        ("created_by", "ALTER TABLE workspaces ADD COLUMN created_by INTEGER"),
+        ("updated_by", "ALTER TABLE workspaces ADD COLUMN updated_by INTEGER"),
+    ]:
+        _ensure_col("workspaces", col, ddl)
 
-    if "workspace_members" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("workspace_members")}
-        if "team_id" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE workspace_members ADD COLUMN team_id INTEGER"))
+    _ensure_col("workspace_members", "team_id", "ALTER TABLE workspace_members ADD COLUMN team_id INTEGER")
+    _ensure_col("workspace_quotas", "seat_limit", "ALTER TABLE workspace_quotas ADD COLUMN seat_limit INTEGER DEFAULT 0")
 
-    if "workspace_quotas" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("workspace_quotas")}
-        if "seat_limit" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE workspace_quotas ADD COLUMN seat_limit INTEGER DEFAULT 0"))
-
-    if "users" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("users")}
+    if "users" in existing_tables:
         for col, ddl in [
             ("email_verified", "ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0"),
             ("mfa_enabled", "ALTER TABLE users ADD COLUMN mfa_enabled INTEGER DEFAULT 0"),
@@ -1857,18 +1842,14 @@ def migrate_schema():
             ("password_changed_at", "ALTER TABLE users ADD COLUMN password_changed_at DATETIME"),
             ("must_change_password", "ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0"),
         ]:
-            if col not in cols:
-                with engine.begin() as conn:
-                    conn.execute(text(ddl))
-        # Widen password column for Argon2id hashes (MySQL); SQLite ignores type width.
-        if not DATABASE_URL.startswith("sqlite"):
+            _ensure_col("users", col, ddl)
+        if _IS_MYSQL:
             try:
                 with engine.begin() as conn:
                     conn.execute(text("ALTER TABLE users MODIFY COLUMN password VARCHAR(255) NOT NULL"))
             except Exception:
                 pass
 
-    # Enterprise data platform — soft delete / optimistic lock / visibility (additive, nullable)
     enterprise_tables = (
         "assistants",
         "knowledge_bases",
@@ -1895,12 +1876,11 @@ def migrate_schema():
         "tenant_version": "ALTER TABLE {t} ADD COLUMN tenant_version INTEGER DEFAULT 1",
     }
     for table in enterprise_tables:
-        if table not in insp.get_table_names():
+        if table not in existing_tables:
             continue
         for col, ddl_tmpl in enterprise_cols.items():
-            _add_column_if_missing(insp, table, col, ddl_tmpl.format(t=table))
+            _ensure_col(table, col, ddl_tmpl.format(t=table))
 
-    # KOS — extended columns on knowledge tables
     kos_kb_cols = {
         "classification": ("ALTER TABLE knowledge_bases ADD COLUMN classification VARCHAR(16) DEFAULT 'internal'", "UPDATE knowledge_bases SET classification = 'internal' WHERE classification IS NULL OR classification = ''"),
         "status": ("ALTER TABLE knowledge_bases ADD COLUMN status VARCHAR(16) DEFAULT 'published'", "UPDATE knowledge_bases SET status = 'published' WHERE status IS NULL OR status = ''"),
@@ -1914,7 +1894,7 @@ def migrate_schema():
     for col, (ddl, backfill) in kos_kb_cols.items():
         if _IS_MYSQL and col in {"tags_json", "labels_json", "aliases_json"}:
             ddl = ddl.replace(" DEFAULT '[]'", "")
-        _add_column_if_missing(insp, "knowledge_bases", col, ddl, backfill_sql=backfill)
+        _ensure_col("knowledge_bases", col, ddl, backfill_sql=backfill)
 
     kos_file_cols = {
         "folder_id": ("ALTER TABLE knowledge_files ADD COLUMN folder_id VARCHAR(32)", None),
@@ -1930,14 +1910,14 @@ def migrate_schema():
     for col, (ddl, backfill) in kos_file_cols.items():
         if _IS_MYSQL and col == "metadata_json":
             ddl = ddl.replace(" DEFAULT '{}'", "")
-        _add_column_if_missing(insp, "knowledge_files", col, ddl, backfill_sql=backfill)
+        _ensure_col("knowledge_files", col, ddl, backfill_sql=backfill)
 
     kos_chunk_cols = {
         "content_hash": "ALTER TABLE knowledge_chunks ADD COLUMN content_hash VARCHAR(64) DEFAULT ''",
         "version_no": "ALTER TABLE knowledge_chunks ADD COLUMN version_no INTEGER DEFAULT 1",
     }
     for col, ddl in kos_chunk_cols.items():
-        _add_column_if_missing(insp, "knowledge_chunks", col, ddl)
+        _ensure_col("knowledge_chunks", col, ddl)
 
     for table_name in (
         "knowledge_folders",
@@ -1970,11 +1950,7 @@ def migrate_schema():
         "eiap_reports",
         "credential_vault",
     ):
-        if table_name not in insp.get_table_names() and table_name in Base.metadata.tables:
-            try:
-                Base.metadata.tables[table_name].create(bind=engine, checkfirst=True)
-            except Exception:
-                pass
+        _ensure_table(table_name)
 
     agent_os_agent_cols = {
         "agent_type": "ALTER TABLE saved_agents ADD COLUMN agent_type VARCHAR(32) DEFAULT 'custom'",
@@ -1985,15 +1961,8 @@ def migrate_schema():
         "template_id": "ALTER TABLE saved_agents ADD COLUMN template_id VARCHAR(32) DEFAULT ''",
         "metadata_json": "ALTER TABLE saved_agents ADD COLUMN metadata_json TEXT",
     }
-    if "saved_agents" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("saved_agents")}
-        for col, ddl in agent_os_agent_cols.items():
-            if col not in cols:
-                try:
-                    with engine.begin() as conn:
-                        conn.execute(text(ddl))
-                except Exception:
-                    pass
+    for col, ddl in agent_os_agent_cols.items():
+        _ensure_col("saved_agents", col, ddl)
 
     attachment_cols = {
         "extracted_text": "ALTER TABLE conversation_attachments ADD COLUMN extracted_text TEXT",
@@ -2002,16 +1971,31 @@ def migrate_schema():
         "knowledge_file_id": "ALTER TABLE conversation_attachments ADD COLUMN knowledge_file_id INTEGER",
         "meta_json": "ALTER TABLE conversation_attachments ADD COLUMN meta_json TEXT",
     }
-    if "conversation_attachments" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("conversation_attachments")}
-        for col, ddl in attachment_cols.items():
-            if col not in cols:
-                try:
-                    with engine.begin() as conn:
-                        conn.execute(text(ddl))
-                except Exception:
-                    pass
+    for col, ddl in attachment_cols.items():
+        _ensure_col("conversation_attachments", col, ddl)
 
+    # Catch-all: ensure any newly added nullable ORM columns exist on legacy DB tables
+    for table_name in list(existing_tables):
+        tbl = Base.metadata.tables.get(table_name)
+        if tbl is None:
+            continue
+        if table_name not in col_cache:
+            col_cache[table_name] = {c["name"] for c in insp.get_columns(table_name)}
+        existing_cols = col_cache[table_name]
+        for col in tbl.columns:
+            if col.name in existing_cols:
+                continue
+            try:
+                col_type = col.type.compile(dialect=engine.dialect)
+                if _IS_POSTGRES:
+                    ddl = f'ALTER TABLE "{table_name}" ADD COLUMN IF NOT EXISTS "{col.name}" {col_type}'
+                else:
+                    ddl = f"ALTER TABLE {table_name} ADD COLUMN {col.name} {col_type}"
+                with engine.begin() as conn:
+                    conn.execute(text(ddl))
+                existing_cols.add(col.name)
+            except Exception as exc:
+                _schema_log.warning("Auto column sync skipped for %s.%s: %s", table_name, col.name, exc)
 
 def init_db():
     Base.metadata.create_all(bind=engine)

@@ -26,7 +26,7 @@ function LoginForm() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(() => searchParams.get("error") || "");
   const [backendOk, setBackendOk] = useState(null);
   const [checkingBackend, setCheckingBackend] = useState(false);
   const [focused, setFocused] = useState(null);
