@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
@@ -59,56 +61,85 @@ from app.services.vector_store import init_vector_store, vector_backend
 
 API_PREFIX = "/api/v1"
 
+_startup_state = {"status": "initializing", "error": ""}
+_startup_event: asyncio.Event | None = None
+
+
+def _run_startup_init() -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        require_secure_jwt_secret()
+        init_db()
+        db = SessionLocal()
+        try:
+            if db.query(User).count() == 0:
+                # STRICT: Always enforce strong password when creating the initial admin
+                assert_production_bootstrap_safe(ADMIN_PASSWORD)
+                assert_first_admin_password(ADMIN_PASSWORD)
+                admin = User(
+                    user_name=ADMIN_USER,
+                    password=hash_password(ADMIN_PASSWORD),
+                    role="admin",
+                    email="novaflow85@gmail.com",  # STRICT: Gmail-only authentication
+                    must_change_password=1 if IS_PRODUCTION else 0,
+                    password_changed_at=None,
+                )
+                db.add(admin)
+                db.commit()
+                db.refresh(admin)
+                ensure_personal_workspace(db, admin)
+                print(
+                    f"[NovaFlow] First admin created: {ADMIN_USER} "
+                    "(must change password on next login)"
+                )
+            if DEMO_SEED:
+                if IS_PRODUCTION:
+                    raise RuntimeError(
+                        "FATAL: NOVAFLOW_DEMO_SEED cannot be enabled in production."
+                    )
+                seed_demo_data(db)
+            load_settings(db)
+            ensure_default_provider(db)
+            try:
+                from app.services.workspace_integrations import apply_public_base_from_env
+
+                applied = apply_public_base_from_env(db)
+                if applied:
+                    print(f"[NovaFlow] Public API base URL: {applied}")
+            except Exception as exc:
+                print(f"[NovaFlow] Public base URL sync skipped: {exc}")
+        finally:
+            db.close()
+        try:
+            init_vector_store()
+        except Exception as exc:
+            print(f"[NovaFlow] Vector store init fallback: {exc}")
+        _startup_state["status"] = "ready"
+        _startup_state["error"] = ""
+    except Exception as exc:
+        _startup_state["status"] = "degraded"
+        _startup_state["error"] = type(exc).__name__
+        print(f"[NovaFlow] Startup initialization error ({type(exc).__name__}): {exc}")
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    require_secure_jwt_secret()
-    init_db()
-    db = SessionLocal()
-    try:
-        if db.query(User).count() == 0:
-            # STRICT: Always enforce strong password when creating the initial admin
-            assert_production_bootstrap_safe(ADMIN_PASSWORD)
-            assert_first_admin_password(ADMIN_PASSWORD)
-            admin = User(
-                user_name=ADMIN_USER,
-                password=hash_password(ADMIN_PASSWORD),
-                role="admin",
-                email="novaflow85@gmail.com",  # STRICT: Gmail-only authentication
-                must_change_password=1 if IS_PRODUCTION else 0,
-                password_changed_at=None,
-            )
-            db.add(admin)
-            db.commit()
-            db.refresh(admin)
-            ensure_personal_workspace(db, admin)
-            print(
-                f"[NovaFlow] First admin created: {ADMIN_USER} "
-                "(must change password on next login)"
-            )
-        if DEMO_SEED:
-            if IS_PRODUCTION:
-                raise RuntimeError(
-                    "FATAL: NOVAFLOW_DEMO_SEED cannot be enabled in production."
-                )
-            seed_demo_data(db)
-        load_settings(db)
-        ensure_default_provider(db)
-        try:
-            from app.services.workspace_integrations import apply_public_base_from_env
+    global _startup_event
+    _startup_event = asyncio.Event()
 
-            applied = apply_public_base_from_env(db)
-            if applied:
-                print(f"[NovaFlow] Public API base URL: {applied}")
-        except Exception as exc:
-            print(f"[NovaFlow] Public base URL sync skipped: {exc}")
-    finally:
-        db.close()
-    try:
-        init_vector_store()
-    except Exception as exc:
-        print(f"[NovaFlow] Vector store init fallback: {exc}")
+    async def _init_and_signal():
+        try:
+            await asyncio.to_thread(_run_startup_init)
+        finally:
+            if _startup_event is not None:
+                _startup_event.set()
+
+    startup_task = None
+    if "pytest" in sys.modules or os.getenv("NOVAFLOW_SYNC_INIT") == "1":
+        _run_startup_init()
+        _startup_event.set()
+    else:
+        startup_task = asyncio.create_task(_init_and_signal())
 
     from app.services.eval_scheduler import background_scheduler_loop
 
@@ -116,6 +147,12 @@ async def lifespan(_app: FastAPI):
     scheduler_task = asyncio.create_task(background_scheduler_loop(stop_event))
     yield
     stop_event.set()
+    if startup_task and not startup_task.done():
+        startup_task.cancel()
+        try:
+            await startup_task
+        except asyncio.CancelledError:
+            pass
     scheduler_task.cancel()
     try:
         await scheduler_task
@@ -124,6 +161,17 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="NovaFlow API", version="9.9.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _wait_for_startup_ready(request, call_next):
+    path = request.url.path or ""
+    if path not in {"/", "/health", "/api/health", "/api/v1/health"} and _startup_event is not None and not _startup_event.is_set():
+        try:
+            await asyncio.wait_for(_startup_event.wait(), timeout=25.0)
+        except asyncio.TimeoutError:
+            pass
+    return await call_next(request)
 
 # Order: outermost last added runs first for request. Trace + security first.
 app.add_middleware(TraceMiddleware)
@@ -174,15 +222,19 @@ app.include_router(voice_ws.router, prefix=API_PREFIX)
 
 
 @app.get("/health")
+@app.get("/api/health")
+@app.get("/api/v1/health")
 def health():
     """Public liveness — no hosts, SQL, or internal metrics."""
-    return ok(
-        {
-            "service": "novaflow-api",
-            "status": "ok",
-            "version": "9.9.0",
-        }
-    )
+    payload = {
+        "service": "novaflow-api",
+        "status": "ok",
+        "version": "9.9.0",
+        "startup_state": _startup_state["status"],
+    }
+    if _startup_state["error"]:
+        payload["startup_error"] = _startup_state["error"]
+    return ok(payload)
 
 
 @app.get("/health/detail")
