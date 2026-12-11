@@ -66,25 +66,18 @@ _startup_event: asyncio.Event | None = None
 
 
 def _classify_startup_error(exc: Exception) -> str:
-    msg = str(exc).lower()
+    import re
+
     ename = type(exc).__name__
-    if "network is unreachable" in msg or "cannot assign requested address" in msg:
-        return f"{ename}: database network unreachable (use IPv4 pooler URL for Supabase)"
-    if "could not translate host name" in msg or "name or service not known" in msg or "nodename nor servname" in msg:
-        return f"{ename}: database hostname could not be resolved"
-    if "timeout expired" in msg or "timed out" in msg:
-        return f"{ename}: database connection timed out (instance may be paused)"
-    if "connection refused" in msg:
-        return f"{ename}: database connection refused"
-    if "password authentication failed" in msg:
-        return f"{ename}: database authentication failed"
-    if "tenant or user not found" in msg:
-        return f"{ename}: Supabase pooler tenant/user not found"
-    if "does not exist" in msg and "database" in msg:
-        return f"{ename}: target database does not exist"
-    if "ssl" in msg or "eof detected" in msg or "closed the connection" in msg:
-        return f"{ename}: database SSL/connection closed"
-    return ename
+    orig = getattr(exc, "orig", None)
+    raw = str(orig or exc).splitlines()[0]
+    # Redact connection URLs, quoted identifiers/hosts, and IP addresses
+    safe = re.sub(r"[a-zA-Z0-9+_-]+://\S+", "<url>", raw)
+    safe = re.sub(r"\"[^\"]+\"", "\"<redacted>\"", safe)
+    safe = re.sub(r"'[^']+'", "'<redacted>'", safe)
+    safe = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", safe)
+    safe = re.sub(r"\b[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,}\b", "<ipv6>", safe)
+    return f"{ename}: {safe[:160]}"
 
 
 def _run_startup_init() -> None:
