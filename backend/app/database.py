@@ -1,4 +1,5 @@
 import logging
+import os
 import uuid
 from datetime import datetime
 
@@ -14,7 +15,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker, relationship
 
-from app.config import DATABASE_URL
+import app.config as _app_config
+from app.config import DATA_DIR, DATABASE_URL
 
 
 class Base(DeclarativeBase):
@@ -1583,19 +1585,53 @@ class ObjectFile(Base):
     update_time = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
-try:
-    from app.data.engine import create_data_engine
-    from app.data.observability import attach_engine_metrics
+def _build_engine(url: str):
+    try:
+        from app.data.engine import create_data_engine
+        from app.data.observability import attach_engine_metrics
 
-    engine = create_data_engine(DATABASE_URL)
-    attach_engine_metrics(engine)
-except Exception:
-    connect_args = (
-        {"check_same_thread": False}
-        if DATABASE_URL.startswith("sqlite")
-        else ({"connect_timeout": 10} if DATABASE_URL.startswith("postgres") else {})
-    )
-    engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args=connect_args)
+        eng = create_data_engine(url)
+        attach_engine_metrics(eng)
+        return eng
+    except Exception:
+        connect_args = (
+            {"check_same_thread": False}
+            if url.startswith("sqlite")
+            else ({"connect_timeout": 10} if url.startswith("postgres") else {})
+        )
+        return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+
+
+_DB_FALLBACK_REASON = ""
+engine = _build_engine(DATABASE_URL)
+
+if not DATABASE_URL.startswith("sqlite") and os.getenv("REQUIRE_EXTERNAL_DB", "0") != "1":
+    try:
+        from sqlalchemy import text as _probe_text
+
+        with engine.connect() as _conn:
+            _conn.execute(_probe_text("SELECT 1"))
+    except Exception as _db_exc:
+        _msg = str(getattr(_db_exc, "orig", _db_exc)).lower()
+        if "tenant or user not found" in _msg or "enotfound" in _msg:
+            _DB_FALLBACK_REASON = "External PostgreSQL tenant/user not found; using container SQLite fallback"
+        elif "network is unreachable" in _msg:
+            _DB_FALLBACK_REASON = "External PostgreSQL unreachable (IPv4 pooler required); using container SQLite fallback"
+        elif "timeout" in _msg or "timed out" in _msg:
+            _DB_FALLBACK_REASON = "External PostgreSQL timed out; using container SQLite fallback"
+        else:
+            _DB_FALLBACK_REASON = f"External database {type(_db_exc).__name__}; using container SQLite fallback"
+        logging.getLogger("novaflow.schema").warning("%s", _DB_FALLBACK_REASON)
+        try:
+            engine.dispose()
+        except Exception:
+            pass
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _fallback_url = f"sqlite:///{(DATA_DIR / 'novaflow.db').as_posix()}"
+        DATABASE_URL = _fallback_url
+        _app_config.DATABASE_URL = _fallback_url
+        os.environ["DATABASE_URL"] = _fallback_url
+        engine = _build_engine(_fallback_url)
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 

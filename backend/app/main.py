@@ -73,6 +73,7 @@ def _classify_startup_error(exc: Exception) -> str:
     raw = str(orig or exc).splitlines()[0]
     # Redact connection URLs, quoted identifiers/hosts, and IP addresses
     safe = re.sub(r"[a-zA-Z0-9+_-]+://\S+", "<url>", raw)
+    safe = re.sub(r"postgres\.[a-zA-Z0-9_-]+", "postgres.<redacted>", safe)
     safe = re.sub(r"\"[^\"]+\"", "\"<redacted>\"", safe)
     safe = re.sub(r"'[^']+'", "'<redacted>'", safe)
     safe = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", safe)
@@ -129,8 +130,15 @@ def _run_startup_init() -> None:
             init_vector_store()
         except Exception as exc:
             print(f"[NovaFlow] Vector store init fallback: {exc}")
-        _startup_state["status"] = "ready"
-        _startup_state["error"] = ""
+        import app.database as _db_mod
+
+        fb_reason = getattr(_db_mod, "_DB_FALLBACK_REASON", "")
+        if fb_reason:
+            _startup_state["status"] = "fallback_sqlite"
+            _startup_state["error"] = fb_reason
+        else:
+            _startup_state["status"] = "ready"
+            _startup_state["error"] = ""
     except Exception as exc:
         _startup_state["status"] = "degraded"
         _startup_state["error"] = _classify_startup_error(exc)
@@ -159,7 +167,14 @@ async def lifespan(_app: FastAPI):
     from app.services.eval_scheduler import background_scheduler_loop
 
     stop_event = asyncio.Event()
-    scheduler_task = asyncio.create_task(background_scheduler_loop(stop_event))
+
+    async def _scheduler_after_startup():
+        if _startup_event is not None:
+            await _startup_event.wait()
+        if not stop_event.is_set():
+            await background_scheduler_loop(stop_event)
+
+    scheduler_task = asyncio.create_task(_scheduler_after_startup())
     yield
     stop_event.set()
     if startup_task and not startup_task.done():
