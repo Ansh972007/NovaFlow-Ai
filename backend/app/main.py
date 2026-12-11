@@ -65,6 +65,28 @@ _startup_state = {"status": "initializing", "error": ""}
 _startup_event: asyncio.Event | None = None
 
 
+def _classify_startup_error(exc: Exception) -> str:
+    msg = str(exc).lower()
+    ename = type(exc).__name__
+    if "network is unreachable" in msg or "cannot assign requested address" in msg:
+        return f"{ename}: database network unreachable (use IPv4 pooler URL for Supabase)"
+    if "could not translate host name" in msg or "name or service not known" in msg or "nodename nor servname" in msg:
+        return f"{ename}: database hostname could not be resolved"
+    if "timeout expired" in msg or "timed out" in msg:
+        return f"{ename}: database connection timed out (instance may be paused)"
+    if "connection refused" in msg:
+        return f"{ename}: database connection refused"
+    if "password authentication failed" in msg:
+        return f"{ename}: database authentication failed"
+    if "tenant or user not found" in msg:
+        return f"{ename}: Supabase pooler tenant/user not found"
+    if "does not exist" in msg and "database" in msg:
+        return f"{ename}: target database does not exist"
+    if "ssl" in msg or "eof detected" in msg or "closed the connection" in msg:
+        return f"{ename}: database SSL/connection closed"
+    return ename
+
+
 def _run_startup_init() -> None:
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -118,7 +140,7 @@ def _run_startup_init() -> None:
         _startup_state["error"] = ""
     except Exception as exc:
         _startup_state["status"] = "degraded"
-        _startup_state["error"] = type(exc).__name__
+        _startup_state["error"] = _classify_startup_error(exc)
         print(f"[NovaFlow] Startup initialization error ({type(exc).__name__}): {exc}")
 
 
